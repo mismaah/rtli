@@ -77,6 +77,16 @@ await page.waitForTimeout(6000);
 const detail = await page.locator('body').innerText();
 check(/BOARD/.test(detail) && /GET OFF/.test(detail), 'trip detail shows board and alight stops');
 
+// Browsing by route: open a route from Home and see it drawn with its stops.
+await page.goto(URL, { waitUntil: 'networkidle', timeout: 45_000 });
+await page.waitForTimeout(4000);
+await page.locator('[data-testid="home-routes"] button').filter({ hasText: /^R2$/ }).click();
+await page.waitForTimeout(4000);
+const routeScreen = await page.locator('body').innerText();
+const routeStopRows = await page.locator('[data-testid="route-stop"]').count();
+check(/stops/i.test(routeScreen) && routeStopRows > 5, `route screen lists its stops (${routeStopRows})`);
+check(/[?&]line=R2\b/.test(page.url()), 'route screen is carried in the link');
+
 // Everything above ran with a network, so nothing should have logged an error.
 check(
   consoleErrors.length === 0,

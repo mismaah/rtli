@@ -1696,6 +1696,18 @@ describe('url state', () => {
     );
   });
 
+  it('carries a route being looked at on its own, beside any trip', () => {
+    expect(readUrlState('?line=R2')).toEqual({ line: 'R2' });
+    expect(readUrlState('?from=me&to=stop:201&line=R2')).toEqual({
+      from: 'me',
+      to: 'stop:201',
+      line: 'R2',
+    });
+    expect(toQueryString({ from: 'me', to: 'stop:201', line: 'R2' })).toBe(
+      '?from=me&to=stop:201&line=R2',
+    );
+  });
+
   it('writes links a person can read', () => {
     expect(toQueryString({ from: 'me', to: 'stop:201' })).toBe('?from=me&to=stop:201');
     expect(toQueryString({ to: '4.17550,73.50930,Rasfannu' })).toBe(

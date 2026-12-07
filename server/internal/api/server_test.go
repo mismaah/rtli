@@ -703,3 +703,33 @@ func TestGraphForDayRejectsWhatItCannotAnswer(t *testing.T) {
 		t.Errorf("today: status = %d, body carries a day timetable: %v", res.StatusCode, strings.Contains(string(body), `"timetable"`))
 	}
 }
+
+// `passive=1` opens a stream that does not mark its routes as watched, which is
+// what keeps the home map's whole-fleet view off the poller's tight interval.
+func TestPassiveStreamIsNotCountedAsWatching(t *testing.T) {
+	front, broker := newStreamingServer(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, front.URL+"/v1/live/stream?routes=133&passive=1", nil)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	for range 100 {
+		if broker.Len() > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if broker.Len() != 1 {
+		t.Fatalf("subscribers = %d, want 1", broker.Len())
+	}
+	if counts := broker.RouteSubscribers(); counts["133"] != 0 {
+		t.Errorf("route 133 watchers = %d, want 0 for a passive stream", counts["133"])
+	}
+}

@@ -64,14 +64,27 @@ function toTrackedBus(track: StreamTrack): TrackedBus {
 }
 
 /**
- * Which routes currently have a live stream feeding them.
+ * Which routes currently have a live stream feeding them, and how many.
  *
  * `useLiveBuses` reads this and stands its poll down for those routes, so the
  * two never both fetch the same positions. It is a module-level registry rather
  * than context because the reader and the writer sit in unrelated parts of the
- * tree, and because there is only ever one stream per tab.
+ * tree.
+ *
+ * Counted rather than a plain set because a tab can hold two streams for a
+ * moment — the home map's passive one and a screen's own — and the one closing
+ * must not take a route away from the one opening.
  */
-const streamedRoutes = new Set<string>();
+const streamCounts = new Map<string, number>();
+const streamedRoutes = {
+  has: (routeCode: string) => (streamCounts.get(routeCode) ?? 0) > 0,
+  add: (routeCode: string) => streamCounts.set(routeCode, (streamCounts.get(routeCode) ?? 0) + 1),
+  delete: (routeCode: string) => {
+    const next = (streamCounts.get(routeCode) ?? 0) - 1;
+    if (next > 0) streamCounts.set(routeCode, next);
+    else streamCounts.delete(routeCode);
+  },
+};
 const listeners = new Set<() => void>();
 
 /**
@@ -84,7 +97,7 @@ const EMPTY_ROUTES: ReadonlySet<string> = new Set();
 let streamedSnapshot: ReadonlySet<string> = EMPTY_ROUTES;
 
 function notify(): void {
-  streamedSnapshot = streamedRoutes.size === 0 ? EMPTY_ROUTES : new Set(streamedRoutes);
+  streamedSnapshot = streamCounts.size === 0 ? EMPTY_ROUTES : new Set(streamCounts.keys());
   for (const listener of listeners) listener();
 }
 
@@ -116,6 +129,18 @@ export interface LiveStreamState {
   streaming: boolean;
 }
 
+export interface LiveStreamOptions {
+  /**
+   * Ask for the positions the server is collecting anyway, without marking the
+   * routes as watched. The home map's whole-fleet view uses this: watching all
+   * fifteen routes would put every one on the server's tight poll and roughly
+   * double what RTL was measured to sustain. Positions then arrive at the
+   * ~10 s recording cadence, which is plenty for an overview, and no arrivals
+   * are sent.
+   */
+  passive?: boolean;
+}
+
 /**
  * Opens one SSE stream for the given routes.
  *
@@ -123,7 +148,10 @@ export interface LiveStreamState {
  * already pauses: there is no reason to hold a connection open for a screen
  * nobody is looking at.
  */
-export function useLiveStream(routeCodes: string[]): LiveStreamState {
+export function useLiveStream(
+  routeCodes: string[],
+  { passive = false }: LiveStreamOptions = {},
+): LiveStreamState {
   const queryClient = useQueryClient();
   const visible = usePageVisible();
   const streaming = useRef(false);
@@ -135,7 +163,9 @@ export function useLiveStream(routeCodes: string[]): LiveStreamState {
   useEffect(() => {
     if (!API_BASE || !visible || key.length === 0) return;
 
-    const source = new EventSource(`${API_BASE}/v1/live/stream?routes=${encodeURIComponent(key)}`);
+    const source = new EventSource(
+      `${API_BASE}/v1/live/stream?routes=${encodeURIComponent(key)}${passive ? '&passive=1' : ''}`,
+    );
     const routes = key.split(',');
 
     const writeBuses = (routeCode: string, update: (buses: TrackedBus[]) => TrackedBus[]) => {
@@ -144,11 +174,26 @@ export function useLiveStream(routeCodes: string[]): LiveStreamState {
       );
     };
 
-    source.addEventListener('open', () => {
+    // Whether this stream's routes are currently counted in the registry. The
+    // count is shared with any other stream, so this one must add and release
+    // exactly once each however many times it errors and reconnects.
+    let registered = false;
+    const register = () => {
       streaming.current = true;
+      if (registered) return;
+      registered = true;
       for (const routeCode of routes) streamedRoutes.add(routeCode);
       notify();
-    });
+    };
+    const release = () => {
+      streaming.current = false;
+      if (!registered) return;
+      registered = false;
+      for (const routeCode of routes) streamedRoutes.delete(routeCode);
+      notify();
+    };
+
+    source.addEventListener('open', register);
 
     source.addEventListener('snapshot', (event) => {
       try {
@@ -166,7 +211,13 @@ export function useLiveStream(routeCodes: string[]): LiveStreamState {
         // Which route this bus belongs to is not on the delta, so every
         // subscribed route is updated where it already knows the bus. Route
         // membership is stable, so this cannot move a bus between routes.
+        //
+        // Routes that do not know it are skipped before writing, not after:
+        // a write stamps the query as updated even when nothing changed, and
+        // on a fifteen-route stream that woke every route for every bus.
         for (const routeCode of routes) {
+          const known = queryClient.getQueryData<TrackedBus[]>(['rtl', 'livecoordinates', routeCode]);
+          if (!known?.some((b) => b.busCode === bus.busCode)) continue;
           writeBuses(routeCode, (buses) => {
             const index = buses.findIndex((b) => b.busCode === bus.busCode);
             if (index === -1) return buses;
@@ -195,18 +246,18 @@ export function useLiveStream(routeCodes: string[]): LiveStreamState {
       // EventSource reconnects on its own. Releasing the routes here hands them
       // straight back to polling, so a dropped stream degrades to the old
       // behaviour within one poll rather than going quiet.
-      streaming.current = false;
-      for (const routeCode of routes) streamedRoutes.delete(routeCode);
-      notify();
+      release();
+      // Nothing polls behind a passive stream, so what it last delivered would
+      // sit on the map as if it were live. Cleared instead; the snapshot that
+      // opens the reconnected stream puts the buses back.
+      if (passive) for (const routeCode of routes) writeBuses(routeCode, () => []);
     });
 
     return () => {
-      streaming.current = false;
-      for (const routeCode of routes) streamedRoutes.delete(routeCode);
-      notify();
+      release();
       source.close();
     };
-  }, [key, visible, queryClient]);
+  }, [key, visible, queryClient, passive]);
 
   return { streaming: streaming.current };
 }

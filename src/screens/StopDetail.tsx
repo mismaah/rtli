@@ -14,11 +14,13 @@ interface Props {
   onClose: () => void;
   onRouteFrom: (stop: Stop) => void;
   onRouteTo: (stop: Stop) => void;
+  /** Opens a route serving this stop on its own, with its buses live. */
+  onOpenRoute: (routeCode: string) => void;
 }
 
 const POLL_MS = 20_000;
 
-export function StopDetail({ stop, graph, onClose, onRouteFrom, onRouteTo }: Props) {
+export function StopDetail({ stop, graph, onClose, onRouteFrom, onRouteTo, onOpenRoute }: Props) {
   const visible = usePageVisible();
   const { t, lang } = useT();
   const dvName = stopSecondary(stop, lang);
@@ -164,7 +166,17 @@ export function StopDetail({ stop, graph, onClose, onRouteFrom, onRouteTo }: Pro
         <div className="flex flex-wrap gap-2">
           {stop.routes.map((code) => {
             const route = graph.routes.get(code);
-            return route ? <RouteChip key={code} route={route} /> : null;
+            return route ? (
+              <button
+                key={code}
+                type="button"
+                onClick={() => onOpenRoute(code)}
+                aria-label={t('viewRoute', { route: route.routeNumber })}
+                className="grid min-h-11 min-w-11 place-items-center rounded-xl border border-white/10 bg-ink-800/70 px-2 active:bg-ink-700/70"
+              >
+                <RouteChip route={route} />
+              </button>
+            ) : null;
           })}
         </div>
       </section>

@@ -1,8 +1,11 @@
+import { useMemo } from 'react';
 import { useSavedPlaces } from '@/store/savedPlaces';
 import { useRecentTrips } from '@/store/recentTrips';
 import { Dv, placeSecondary, placeText, useT } from '@/i18n';
 import type { GeolocationStatus } from '@/hooks/useGeolocation';
-import type { Place, TransitGraph } from '@/lib/transit/types';
+import { RouteChip } from '@/components/RouteChip';
+import { sortedRoutes } from '@/lib/transit/routeView';
+import type { Place, Route, TransitGraph } from '@/lib/transit/types';
 
 interface Props {
   graph: TransitGraph;
@@ -15,6 +18,8 @@ interface Props {
   onPickRecent: (origin: Place, destination: Place) => void;
   onPickSaved: (destination: Place) => void;
   onManageSaved: () => void;
+  /** Opens one route on its own, with its buses live on the map. */
+  onPickRoute: (route: Route) => void;
 }
 
 export function Home({
@@ -28,8 +33,10 @@ export function Home({
   onPickRecent,
   onPickSaved,
   onManageSaved,
+  onPickRoute,
 }: Props) {
   const saved = useSavedPlaces((s) => s.places);
+  const routes = useMemo(() => sortedRoutes(graph), [graph]);
   const recents = useRecentTrips((s) => s.trips);
   const { t, lang } = useT();
 
@@ -65,6 +72,29 @@ export function Home({
           {geoStatus === 'denied' ? t('locationBlocked') : t('useMyLocation')}
         </button>
       )}
+
+      {/* The other way in: a rider who knows their bus and just wants to see it coming. */}
+      <section>
+        <h2 className="mb-2 px-1 text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+          {t('headingRoutes')}
+        </h2>
+        <div
+          className="no-scrollbar -mx-1 flex gap-2 overflow-x-auto px-1 pb-1"
+          data-testid="home-routes"
+        >
+          {routes.map((route) => (
+            <button
+              key={route.code}
+              type="button"
+              onClick={() => onPickRoute(route)}
+              aria-label={t('viewRoute', { route: route.routeNumber })}
+              className="grid min-h-11 min-w-11 shrink-0 place-items-center rounded-xl border border-white/10 bg-ink-800/70 px-2 active:bg-ink-700/70"
+            >
+              <RouteChip route={route} />
+            </button>
+          ))}
+        </div>
+      </section>
 
       {saved.length > 0 && (
         <section>

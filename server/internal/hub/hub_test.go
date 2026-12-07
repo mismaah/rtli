@@ -231,3 +231,34 @@ func TestZeroLimitsFallBackToDefaults(t *testing.T) {
 		t.Errorf("max connections = %d, want the default %d", max, DefaultMaxConnections)
 	}
 }
+
+// A passive viewer receives positions but never counts as watching, so it can
+// not pull a route onto the tight poll interval.
+func TestPassiveSubscriberIsNotAWatcher(t *testing.T) {
+	h := New()
+	passive, err := h.SubscribePassive("c1", []string{"133", "132"})
+	if err != nil {
+		t.Fatalf("SubscribePassive: %v", err)
+	}
+	defer h.Unsubscribe(passive)
+
+	if counts := h.RouteSubscribers(); counts["133"] != 0 || counts["132"] != 0 {
+		t.Fatalf("passive subscriber counted as a watcher: %v", counts)
+	}
+
+	active := mustSubscribe(t, h, "c2", "133")
+	defer h.Unsubscribe(active)
+	if counts := h.RouteSubscribers(); counts["133"] != 1 {
+		t.Fatalf("route 133 watchers = %d, want 1", counts["133"])
+	}
+
+	h.Publish("etas", "133", []byte(`{}`))
+	h.Publish("bus", "133", []byte(`{"busCode":"b"}`))
+
+	if event := <-passive.Events(); event.Name != "bus" {
+		t.Fatalf("passive subscriber received %q first, want bus (etas skipped)", event.Name)
+	}
+	if event := <-active.Events(); event.Name != "etas" {
+		t.Fatalf("active subscriber received %q first, want etas", event.Name)
+	}
+}
