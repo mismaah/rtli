@@ -18,6 +18,8 @@ import { TripDetail, StartJourneyBar } from '@/screens/TripDetail';
 import { StopDetail } from '@/screens/StopDetail';
 import { JourneyNav, JourneyActionBar } from '@/screens/JourneyNav';
 import { Saved } from '@/screens/Saved';
+import { RouteDetail } from '@/screens/RouteDetail';
+import { RouteFilter } from '@/components/RouteFilter';
 import { useDayGraph, useTransitGraph } from '@/hooks/useTransitGraph';
 import { useLiveStream } from '@/hooks/useLiveStream';
 import { useGeolocation } from '@/hooks/useGeolocation';
@@ -31,6 +33,16 @@ import { useNowMinutes } from '@/hooks/useNowMinutes';
 import { useWakeLock } from '@/hooks/useWakeLock';
 import { useSavedPlaces } from '@/store/savedPlaces';
 import { useRecentTrips } from '@/store/recentTrips';
+import { usePrefs } from '@/store/prefs';
+import { hasBackend } from '@/config';
+import {
+  filteredRoutes,
+  findRoute,
+  HOME_SHAPE_LIMIT,
+  routeStops,
+  sortedRoutes,
+  toggleRouteFilter,
+} from '@/lib/transit/routeView';
 import { boundsOf } from '@/lib/geo';
 import { findSharedJourney, itinerarySignature, refreshItinerary } from '@/lib/transit/plan';
 import { applyWalkPaths, walkLineOf } from '@/lib/transit/walkPaths';
@@ -46,10 +58,11 @@ import { readUrlState, writeUrlState } from '@/lib/urlState';
 import type { JourneyStep } from '@/lib/transit/journey';
 import { useT } from '@/i18n';
 import { DayTimetableError, RtlApiError } from '@/api/rtl';
-import type { Itinerary, Place, Stop, TripTiming, WalkLeg } from '@/lib/transit/types';
+import type { Itinerary, Place, Route, Stop, TripTiming, WalkLeg } from '@/lib/transit/types';
+import type { LatLng } from '@/lib/geo';
 import { otherDayOf, timingFromUrl, timingToUrl, today } from '@/lib/tripTiming';
 
-type View = 'home' | 'results' | 'detail' | 'stop' | 'saved';
+type View = 'home' | 'results' | 'detail' | 'stop' | 'saved' | 'route';
 type Searching = 'origin' | 'destination' | 'save' | null;
 
 export default function App() {
@@ -81,6 +94,11 @@ export default function App() {
   const [searching, setSearching] = useState<Searching>(null);
   const [selected, setSelected] = useState<Itinerary | null>(null);
   const [selectedStop, setSelectedStop] = useState<Stop | null>(null);
+  /** The route being looked at on its own, and the screen to go back to from it. */
+  const [selectedRoute, setSelectedRoute] = useState<Route | null>(null);
+  const [routeBack, setRouteBack] = useState<View>('home');
+  /** Whether the open stop was reached from a route, so closing it goes back there. */
+  const [stopFromRoute, setStopFromRoute] = useState(false);
   const [snap, setSnap] = useState<SheetSnap>('half');
   /** Whether the map is still tracking the rider, or they have panned away. */
   const [following, setFollowing] = useState(true);
@@ -109,6 +127,8 @@ export default function App() {
   // the itinerary it belongs to has been planned and picked out of the results.
   const pendingStep = useRef<string | null>(initialUrl.step ?? null);
   const pendingSince = useRef<string | null>(initialUrl.since ?? null);
+  // A route being looked at on its own, which needs the graph to be found in.
+  const pendingLine = useRef<string | null>(initialUrl.line ?? null);
 
   /** Leaving now, unless the link pinned a departure or an arrival. */
   const [timing, setTiming] = useState<TripTiming>(() => timingFromUrl(initialUrl));
@@ -179,13 +199,41 @@ export default function App() {
     watchRoutes: chosenRoutes,
   });
 
+  /**
+   * The screen on view, readable from effects that must not depend on it.
+   * Assigned during render so the effect below sees the view of the same render.
+   */
+  const viewRef = useRef<View>(view);
+  viewRef.current = view;
+
   useEffect(() => {
     if (origin && destination) {
+      recordTrip(origin, destination);
+      // A route being watched stays on screen when a location fix completes a
+      // trip behind it — which is what a refresh on the route screen does, the
+      // link carrying both the trip and the route.
+      if (viewRef.current === 'route') return;
       setView('results');
       setSnap('half');
-      recordTrip(origin, destination);
     }
   }, [origin, destination, recordTrip]);
+
+  /** Opens a route on its own, remembering where to go back to. */
+  const openRoute = useCallback((route: Route, back: View) => {
+    setSelectedRoute(route);
+    setRouteBack(back);
+    setView('route');
+    setSnap('half');
+  }, []);
+
+  // Honours `?line=` once there is a graph to find the route in.
+  useEffect(() => {
+    const line = pendingLine.current;
+    if (!line || !graph) return;
+    pendingLine.current = null;
+    const route = findRoute(graph, line);
+    if (route) openRoute(route, 'home');
+  }, [graph, openRoute]);
 
   /**
    * Opens the trip a shared link points at, once the plan that contains it has
@@ -243,12 +291,19 @@ export default function App() {
     return Math.round((typeof window === 'undefined' ? 800 : window.innerHeight) * fraction) + 24;
   }, [snap, wide]);
 
+  /** The open route's stops, for the map to draw it by and frame it on. */
+  const shownRouteStops = useMemo(
+    () => (graph && view === 'route' && selectedRoute ? routeStops(selectedRoute, graph) : []),
+    [graph, view, selectedRoute],
+  );
+
   const highlighted = useMemo(() => {
+    if (view === 'route') return shownRouteStops.map((s) => s.code);
     if (!selected) return [];
     return selected.legs.flatMap((l) =>
       l.kind === 'bus' ? [l.boardStop.code, l.alightStop.code] : [],
     );
-  }, [selected]);
+  }, [selected, view, shownRouteStops]);
 
   /**
    * Each bus leg as the map needs to draw it: the route, where its stops are,
@@ -289,16 +344,61 @@ export default function App() {
   const streamedRoutes = useMemo(
     () =>
       // Live buses say nothing about a trip planned for another day.
-      planDay
-        ? []
-        : view === 'detail'
-          ? busLegs.map((leg) => leg.route.code)
-          : view === 'results'
-            ? routeCodesOf(itineraries)
-            : [],
-    [view, busLegs, itineraries, planDay],
+      view === 'route' && selectedRoute
+        ? [selectedRoute.code]
+        : planDay
+          ? []
+          : view === 'detail'
+            ? busLegs.map((leg) => leg.route.code)
+            : view === 'results'
+              ? routeCodesOf(itineraries)
+              : [],
+    [view, busLegs, itineraries, planDay, selectedRoute],
   );
   useLiveStream(streamedRoutes);
+
+  /**
+   * Every bus in the network on the home map, narrowed by the route filter.
+   *
+   * Streamed passively: the server is recording every route at its ~10 s floor
+   * whatever anyone looks at, so showing those fixes costs RTL nothing, where
+   * watching all fifteen routes would put each on the tight poll and double what
+   * RTL was measured to sustain. For the same reason nothing is polled for this
+   * view: with no backend, or no stream, the home map simply has no buses, and a
+   * route's own screen is where its buses are polled.
+   */
+  const homeFilter = usePrefs((s) => s.homeRoutes);
+  const setHomeFilter = usePrefs((s) => s.setHomeRoutes);
+  const allRoutes = useMemo(() => (graph ? sortedRoutes(graph) : []), [graph]);
+  const allRouteCodes = useMemo(() => allRoutes.map((r) => r.code), [allRoutes]);
+  const homeRouteCodes = useMemo(
+    () => filteredRoutes(homeFilter, allRouteCodes),
+    [homeFilter, allRouteCodes],
+  );
+  const homeLive = view === 'home' && hasBackend;
+  useLiveStream(homeLive ? homeRouteCodes : [], { passive: true });
+  // Mounted before the stream opens rather than once it has, so its opening
+  // snapshot lands in a query something is already observing — positions are
+  // never cached unobserved — and the buses appear on the first frame.
+  const homeBusRoutes = useMemo(
+    () => (homeLive ? homeRouteCodes.flatMap((code) => graph?.routes.get(code) ?? []) : []),
+    [homeLive, homeRouteCodes, graph],
+  );
+  /** A narrowed filter few enough to draw: its routes' shapes, and the map framed on them. */
+  const homeShapeRoutes = useMemo(
+    () =>
+      homeLive && homeFilter !== null && homeRouteCodes.length <= HOME_SHAPE_LIMIT
+        ? homeRouteCodes.flatMap((code) => graph?.routes.get(code) ?? [])
+        : [],
+    [homeLive, homeFilter, homeRouteCodes, graph],
+  );
+  const framedPoints = useMemo<LatLng[] | undefined>(() => {
+    if (view === 'route') return shownRouteStops;
+    if (graph && homeShapeRoutes.length > 0) {
+      return homeShapeRoutes.flatMap((route) => routeStops(route, graph));
+    }
+    return undefined;
+  }, [view, shownRouteStops, graph, homeShapeRoutes]);
 
   /** Stops on a drawn route that this journey passes by rather than uses. */
   const dimmedStops = useMemo(() => {
@@ -455,6 +555,10 @@ export default function App() {
       from: origin ? encodePlace(origin) : encodeRef(pendingFrom.current),
       to: destination ? encodePlace(destination) : encodeRef(pendingTo.current),
       ...timingToUrl(timing, todayDate),
+      line:
+        view === 'route' && selectedRoute
+          ? selectedRoute.routeNumber
+          : (pendingLine.current ?? undefined),
       route:
         view === 'detail' && selected
           ? itinerarySignature(selected)
@@ -470,6 +574,7 @@ export default function App() {
     timing,
     todayDate,
     selected,
+    selectedRoute,
     view,
     journey.active,
     journey.step,
@@ -494,6 +599,7 @@ export default function App() {
       const stop = graph?.stops.get(stopCode);
       if (!stop) return;
       setSelectedStop(stop);
+      setStopFromRoute(viewRef.current === 'route');
       setView('stop');
       setSnap('half');
     },
@@ -561,6 +667,31 @@ export default function App() {
             busLegs.map((leg) => (
               <BusMarkers key={leg.route.code} route={leg.route} />
             ))}
+          {view === 'route' && selectedRoute && (
+            <>
+              <RouteShapeLayer
+                routeCode={selectedRoute.code}
+                color={selectedRoute.color}
+                stopPoints={NO_POINTS}
+                boardIndex={-1}
+                alightIndex={-1}
+              />
+              <BusMarkers route={selectedRoute} />
+            </>
+          )}
+          {homeShapeRoutes.map((route) => (
+            <RouteShapeLayer
+              key={route.code}
+              routeCode={route.code}
+              color={route.color}
+              stopPoints={NO_POINTS}
+              boardIndex={-1}
+              alightIndex={-1}
+            />
+          ))}
+          {homeBusRoutes.map((route) => (
+            <BusMarkers key={route.code} route={route} poll={false} />
+          ))}
           {walkedDetail && <WalkRouteLayer itinerary={walkedDetail} />}
           {journey.active ? (
             <FollowUser
@@ -570,7 +701,12 @@ export default function App() {
               onUserMove={() => setFollowing(false)}
             />
           ) : (
-            <FitBounds selected={walkedDetail} origin={origin} destination={destination} />
+            <FitBounds
+              selected={walkedDetail}
+              origin={origin}
+              destination={destination}
+              points={framedPoints}
+            />
           )}
         </LazyMap>
 
@@ -597,6 +733,15 @@ export default function App() {
             </div>
             <LanguagePicker />
           </div>
+
+          {homeLive && allRoutes.length > 0 && (
+            <RouteFilter
+              routes={allRoutes}
+              value={homeFilter}
+              onToggle={(code) => setHomeFilter(toggleRouteFilter(homeFilter, code, allRouteCodes))}
+              onAll={() => setHomeFilter(null)}
+            />
+          )}
 
           {(!online || data?.fromCache) && (
             <div className="pointer-events-auto mt-2 inline-flex items-center gap-2 rounded-full bg-amber-500/15 px-3 py-1.5 text-[11px] font-medium text-amber-200 backdrop-blur">
@@ -627,6 +772,7 @@ export default function App() {
             }}
             onPickSaved={chooseDestination}
             onManageSaved={() => setView('saved')}
+            onPickRoute={(route) => openRoute(route, 'home')}
           />
         )}
 
@@ -690,7 +836,19 @@ export default function App() {
           <StopDetail
             stop={selectedStop}
             graph={graph}
-            onClose={() => setView(destination ? 'results' : 'home')}
+            onClose={() =>
+              setView(
+                stopFromRoute && selectedRoute
+                  ? 'route'
+                  : origin && destination
+                    ? 'results'
+                    : 'home',
+              )
+            }
+            onOpenRoute={(code) => {
+              const route = graph.routes.get(code);
+              if (route) openRoute(route, origin && destination ? 'results' : 'home');
+            }}
             onRouteFrom={(s) => {
               chooseOrigin({ name: s.name, lat: s.lat, lng: s.lng, stopCode: s.code });
               setView(destination ? 'results' : 'home');
@@ -698,6 +856,15 @@ export default function App() {
             onRouteTo={(s) => {
               chooseDestination({ name: s.name, lat: s.lat, lng: s.lng, stopCode: s.code });
             }}
+          />
+        )}
+
+        {graph && view === 'route' && selectedRoute && (
+          <RouteDetail
+            route={selectedRoute}
+            graph={graph}
+            onClose={() => setView(routeBack === 'results' && !(origin && destination) ? 'home' : routeBack)}
+            onSelectStop={handleStopSelect}
           />
         )}
 
@@ -772,12 +939,16 @@ function FitBounds({
   selected,
   origin,
   destination,
+  points: framed,
 }: {
   selected: Itinerary | null;
   origin: Place | null;
   destination: Place | null;
+  /** Something else the sheet is about — a route — framed instead of the trip. */
+  points?: readonly LatLng[];
 }) {
   const points = useMemo(() => {
+    if (framed && framed.length > 0) return [...framed];
     if (selected) {
       return selected.legs.flatMap((l) =>
         l.kind === 'bus'
@@ -792,10 +963,13 @@ function FitBounds({
     }
     if (origin && destination) return [origin, destination];
     return [];
-  }, [selected, origin, destination]);
+  }, [selected, origin, destination, framed]);
 
   return <FitBoundsInner points={points} />;
 }
+
+/** No stops to split a route's shape by, so it is drawn whole. Stable across renders. */
+const NO_POINTS: readonly LatLng[] = [];
 
 const NOWHERE: [[number, number], [number, number]] = [
   [0, 0],

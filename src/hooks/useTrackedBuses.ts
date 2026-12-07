@@ -24,8 +24,11 @@ export interface TrackedBuses {
  * hands back the latest snapshot. Keeping that history outside the component is
  * also what lets a trail survive leaving a route and coming back to it.
  */
-export function useTrackedBuses(routeCode: string | null): TrackedBuses {
-  const { data, dataUpdatedAt } = useLiveBuses(routeCode);
+export function useTrackedBuses(routeCode: string | null, poll = true): TrackedBuses {
+  // `poll: false` reads only what a stream writes. The home map shows the whole
+  // fleet that way; polling fifteen routes from every phone would not be fair
+  // on RTL, so with no stream it simply shows no buses.
+  const { data, dataUpdatedAt } = useLiveBuses(routeCode, poll);
   // The same query the route's shape layer draws from, so this costs no fetch.
   const { data: shape } = useRoadShape(routeCode);
   const tracks = useSyncExternalStore(

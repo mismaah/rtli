@@ -40,7 +40,12 @@ type Subscriber struct {
 	events chan Event
 	routes map[string]struct{}
 	client string
-	mu     sync.RWMutex
+	// passive subscribers are looking, not watching: they receive the fixes the
+	// poller is already collecting but do not count towards RouteSubscribers,
+	// so they never pull a route onto the tight interval or start its ETA
+	// polling. See SubscribePassive.
+	passive bool
+	mu      sync.RWMutex
 	// dropped counts events discarded because the buffer was full, so a
 	// struggling connection is visible rather than silently lossy.
 	dropped atomic.Uint64
@@ -52,10 +57,16 @@ func (s *Subscriber) Events() <-chan Event { return s.events }
 // Dropped reports how many events this subscriber missed.
 func (s *Subscriber) Dropped() uint64 { return s.dropped.Load() }
 
-// wants reports whether this subscriber cares about an event's route.
-func (s *Subscriber) wants(routeCode string) bool {
+// wants reports whether this subscriber cares about an event.
+func (s *Subscriber) wants(name, routeCode string) bool {
 	if routeCode == "" {
 		return true
+	}
+	// Arrivals are polled only for routes someone is watching, and a passive
+	// subscriber has said it has no use for them; forwarding another client's
+	// would be bytes to a phone that only draws dots.
+	if s.passive && name == "etas" {
+		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -125,6 +136,25 @@ func NewWithLimits(maxConnections, maxPerClient int) *Hub {
 // client identifies the connecting host for the per-client cap; see RealIP in
 // the api package for why that cannot simply be RemoteAddr here.
 func (h *Hub) Subscribe(client string, routes []string) (*Subscriber, error) {
+	return h.subscribe(client, routes, false)
+}
+
+// SubscribePassive registers a client that wants a route's positions at
+// whatever rate they are already being collected, without asking for more.
+//
+// This is what lets the home map show the whole fleet. Every route is polled at
+// IdleInterval for the recorder whether or not anyone looks, so streaming those
+// fixes costs upstream nothing. Counting the viewer as a watcher would instead
+// put all fifteen routes on the 3 s interval plus ETA polling — about 6 req/s,
+// twice what upstream was measured to sustain — for as long as a single visitor
+// sat on the opening screen.
+//
+// Passive subscriptions share the connection caps with ordinary ones.
+func (h *Hub) SubscribePassive(client string, routes []string) (*Subscriber, error) {
+	return h.subscribe(client, routes, true)
+}
+
+func (h *Hub) subscribe(client string, routes []string, passive bool) (*Subscriber, error) {
 	set := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
 		set[r] = struct{}{}
@@ -140,7 +170,7 @@ func (h *Hub) Subscribe(client string, routes []string) (*Subscriber, error) {
 		return nil, &ErrAtCapacity{PerClient: true}
 	}
 
-	sub := &Subscriber{events: make(chan Event, bufferSize), routes: set, client: client}
+	sub := &Subscriber{events: make(chan Event, bufferSize), routes: set, client: client, passive: passive}
 	h.subscribers[sub] = struct{}{}
 	h.perClient[client]++
 	return sub, nil
@@ -175,7 +205,7 @@ func (h *Hub) Publish(name, routeCode string, data []byte) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for sub := range h.subscribers {
-		if !sub.wants(routeCode) {
+		if !sub.wants(name, routeCode) {
 			continue
 		}
 		select {
@@ -188,13 +218,17 @@ func (h *Hub) Publish(name, routeCode string, data []byte) {
 
 // RouteSubscribers reports how many clients are watching each route. The poller
 // reads this to decide which routes deserve a tight interval and which only need
-// to be sampled often enough to keep the history fed.
+// to be sampled often enough to keep the history fed. Passive subscribers are
+// not counted; see SubscribePassive.
 func (h *Hub) RouteSubscribers() map[string]int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
 	counts := make(map[string]int)
 	for sub := range h.subscribers {
+		if sub.passive {
+			continue
+		}
 		sub.mu.RLock()
 		for route := range sub.routes {
 			counts[route]++

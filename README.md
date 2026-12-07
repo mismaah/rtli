@@ -404,6 +404,7 @@ true age of the reading.
 | `GET /v1/etas?routes=…` | One request in place of a per-route fan-out |
 | `GET /v1/history` | Measured headways, ride times and lateness — see above |
 | `GET /v1/live/stream?routes=…` | SSE: snapshot on connect, then per-bus deltas |
+| `GET /v1/live/stream?routes=…&passive=1` | The same, without marking the routes as watched: they stay on the 10 s recording poll and get no ETA polling. The home map's whole-fleet view uses it |
 | `GET /v1/live/{routeCode}` | Plain-JSON positions, for clients that cannot stream |
 | `GET /v1/meta`, `/healthz` | Freshness and liveness |
 | `POST /v1/admin/rpc` | Signed, read-only diagnostics — off unless a key is configured |

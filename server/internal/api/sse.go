@@ -45,9 +45,17 @@ func (s *Server) handleLiveStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// `passive=1` asks for the positions the recorder is collecting anyway,
+	// without marking the routes as watched — the home map's whole-fleet view.
+	// See hub.SubscribePassive for why that distinction is the upstream's limit.
+	subscribe := s.hub.Subscribe
+	if r.URL.Query().Get("passive") == "1" {
+		subscribe = s.hub.SubscribePassive
+	}
+
 	// Claim a slot before writing any headers, so a refusal is still an
 	// ordinary JSON error the client can read rather than a truncated stream.
-	sub, err := s.hub.Subscribe(RealIP(r, s.trustProxy), codes)
+	sub, err := subscribe(RealIP(r, s.trustProxy), codes)
 	if err != nil {
 		var capacity *hub.ErrAtCapacity
 		if errors.As(err, &capacity) {

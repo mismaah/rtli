@@ -70,10 +70,13 @@ function announceSelection(busCode: string) {
  * Markers are kept and moved rather than recreated each poll, so buses glide to
  * their new position instead of flickering, and so an arrow can be swung to the
  * heading inferred in `busTracks` rather than snapping about.
+ *
+ * `poll: false` draws only what a live stream delivers, for the home map's
+ * whole-fleet view; see `useTrackedBuses`.
  */
-export function BusMarkers({ route }: { route: Route }) {
+export function BusMarkers({ route, poll = true }: { route: Route; poll?: boolean }) {
   const map = useMap();
-  const { tracks, updatedAt } = useTrackedBuses(route.code);
+  const { tracks, updatedAt } = useTrackedBuses(route.code, poll);
   const markers = useRef(new Map<string, MarkerEntry>());
   const [selected, setSelected] = useState<string | null>(null);
   const [host] = useState(() => document.createElement('div'));

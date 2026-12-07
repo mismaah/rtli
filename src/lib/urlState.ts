@@ -29,9 +29,14 @@ export interface UrlState {
   step?: string;
   /** Minutes since Malé midnight the journey was started, so elapsed survives a reload. */
   since?: string;
+  /**
+   * A bus route being looked at on its own, by route number (`R2`). Named
+   * `line` because `route` already means the chosen itinerary.
+   */
+  line?: string;
 }
 
-const KEYS = ['from', 'to', 'depart', 'arrive', 'route', 'step', 'since'] as const;
+const KEYS = ['from', 'to', 'depart', 'arrive', 'route', 'step', 'since', 'line'] as const;
 
 export function readUrlState(search: string = window.location.search): UrlState {
   const params = new URLSearchParams(search);

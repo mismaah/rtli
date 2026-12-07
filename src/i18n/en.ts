@@ -141,6 +141,23 @@ export const en = {
   now: 'Now',
   routesServingStop: 'Routes serving this stop',
 
+  // ---- Routes ----------------------------------------------------------
+  headingRoutes: 'Routes',
+  viewRoute: 'Show route {route} and its buses',
+  busesLiveOne: '{n} bus live',
+  busesLiveMany: '{n} buses live',
+  noBusesReporting: 'No buses reporting on this route right now.',
+  checkingBuses: 'Looking for buses…',
+  aboutEvery: 'About every {n} min',
+  minibus: 'Minibus',
+  routeStops: 'Stops',
+  noLiveEstimate: '—',
+  noLiveEstimateLabel: 'No live estimate',
+  back: 'Back',
+  mapFilterLabel: 'Buses shown on the map',
+  allRoutes: 'All',
+  showRouteOnMap: 'Show {route} buses on the map',
+
   // ---- Saved places ----------------------------------------------------
   savedPlaces: 'Saved places',
   addAPlace: '+ Add a place',
