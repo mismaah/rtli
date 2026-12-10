@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useReducer } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { fetchStopEtas } from '@/api/rtl';
 import { formatEta, parseEta } from '@/lib/transit/parseEta';
@@ -6,6 +6,9 @@ import { usePageVisible } from '@/hooks/usePageVisible';
 import { usePositionEtas } from '@/hooks/usePositionEtas';
 import { Dv, routeText, stopSecondary, stopText, useT } from '@/i18n';
 import { RouteChip } from '@/components/RouteChip';
+import { TrackIcon } from '@/components/map/BusMarkers';
+import { readTracks, subscribeTracks } from '@/lib/transit/trackStore';
+import { sameTarget, trackableRows, type LiveBusCodes, type TrackTarget } from '@/lib/transit/tracking';
 import type { Stop, TransitGraph } from '@/lib/transit/types';
 
 interface Props {
@@ -16,11 +19,27 @@ interface Props {
   onRouteTo: (stop: Stop) => void;
   /** Opens a route serving this stop on its own, with its buses live. */
   onOpenRoute: (routeCode: string) => void;
+  /** Follows an arriving bus on the map. Without it the board offers no Track buttons. */
+  onTrackBus?: (target: TrackTarget) => void;
+  /** Stops following, for the button of the bus already being followed. */
+  onUntrack?: () => void;
+  /** The bus the map is following, so its row can say so. */
+  tracked?: TrackTarget | null;
 }
 
 const POLL_MS = 20_000;
 
-export function StopDetail({ stop, graph, onClose, onRouteFrom, onRouteTo, onOpenRoute }: Props) {
+export function StopDetail({
+  stop,
+  graph,
+  onClose,
+  onRouteFrom,
+  onRouteTo,
+  onOpenRoute,
+  onTrackBus,
+  onUntrack,
+  tracked = null,
+}: Props) {
   const visible = usePageVisible();
   const { t, lang } = useT();
   const dvName = stopSecondary(stop, lang);
@@ -82,6 +101,9 @@ export function StopDetail({ stop, graph, onClose, onRouteFrom, onRouteTo, onOpe
     return rows.sort((a, b) => a.eta.minutes - b.eta.minutes);
   }, [arrivals, derived, stop.code]);
 
+  const live = useLiveBusCodes(stop.routes);
+  const rows = useMemo(() => trackableRows(shown, live), [shown, live]);
+
   return (
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-3">
@@ -131,7 +153,7 @@ export function StopDetail({ stop, graph, onClose, onRouteFrom, onRouteTo, onOpe
         )}
 
         <div className="overflow-hidden rounded-xl bg-ink-900">
-          {shown.map((a, i) => {
+          {rows.map((a, i) => {
             const route = graph.routes.get(a.routeCode);
             if (!route) return null;
             return (
@@ -153,6 +175,15 @@ export function StopDetail({ stop, graph, onClose, onRouteFrom, onRouteTo, onOpe
                 <span className="shrink-0 text-sm font-semibold tabular-nums text-live-500">
                   {a.eta.minutes === 0 ? t('now') : formatEta(a.eta, t)}
                 </span>
+                {onTrackBus && a.track && (
+                  <TrackButton
+                    target={a.track}
+                    active={sameTarget(a.track, tracked)}
+                    label={t('trackBusOnMap', { route: route.routeNumber, bus: a.track.busCode })}
+                    onTrack={onTrackBus}
+                    onUntrack={onUntrack}
+                  />
+                )}
               </div>
             );
           })}
@@ -182,4 +213,55 @@ export function StopDetail({ stop, graph, onClose, onRouteFrom, onRouteTo, onOpe
       </section>
     </div>
   );
+}
+
+function TrackButton({
+  target,
+  active,
+  label,
+  onTrack,
+  onUntrack,
+}: {
+  target: TrackTarget;
+  active: boolean;
+  label: string;
+  onTrack: (target: TrackTarget) => void;
+  onUntrack?: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      data-testid="stop-track"
+      aria-label={label}
+      aria-pressed={active}
+      title={label}
+      onClick={() => (active ? onUntrack?.() : onTrack(target))}
+      className={`-me-1.5 grid size-11 shrink-0 place-items-center rounded-full ${
+        active ? 'bg-brand-500 text-white active:bg-brand-400' : 'text-brand-400 active:bg-white/10'
+      }`}
+    >
+      <TrackIcon className="size-5" />
+    </button>
+  );
+}
+
+/**
+ * Which buses each route has on the map right now, read from the same track
+ * history the markers draw from. `usePositionEtas` above is what keeps those
+ * routes fed while this board is open, so nothing extra is fetched for it.
+ */
+function useLiveBusCodes(routeCodes: string[]): LiveBusCodes {
+  const [version, bump] = useReducer((n: number) => n + 1, 0);
+  const key = [...routeCodes].sort().join(',');
+
+  useEffect(() => {
+    const codes = key ? key.split(',') : [];
+    const stop = codes.map((code) => subscribeTracks(code, bump));
+    return () => stop.forEach((off) => off());
+  }, [key]);
+
+  return useMemo(() => {
+    const codes = key ? key.split(',') : [];
+    return new Map(codes.map((code) => [code, new Set(readTracks(code).map((t) => t.busCode))]));
+  }, [key, version]); // eslint-disable-line react-hooks/exhaustive-deps -- `version` is the store changing
 }

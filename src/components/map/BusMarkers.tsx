@@ -74,7 +74,18 @@ function announceSelection(busCode: string) {
  * `poll: false` draws only what a live stream delivers, for the home map's
  * whole-fleet view; see `useTrackedBuses`.
  */
-export function BusMarkers({ route, poll = true }: { route: Route; poll?: boolean }) {
+interface Props {
+  route: Route;
+  poll?: boolean;
+  /** The bus on this route the map is following, if any. */
+  trackedBus?: string | null;
+  /** Offers following from the bus popup. Without it the popup has no Track button. */
+  onTrack?: (busCode: string) => void;
+  /** Called when following ends here: the rider moved the map, closed the popup, or the bus left. */
+  onUntrack?: () => void;
+}
+
+export function BusMarkers({ route, poll = true, trackedBus = null, onTrack, onUntrack }: Props) {
   const map = useMap();
   const { tracks, updatedAt } = useTrackedBuses(route.code, poll);
   const markers = useRef(new Map<string, MarkerEntry>());
@@ -84,12 +95,32 @@ export function BusMarkers({ route, poll = true }: { route: Route; poll?: boolea
   // Mirrors `selected` for the cross-route listener below, which runs before a
   // state update has been flushed.
   const selectedRef = useRef<string | null>(null);
+  // Read from the animation loop and from map event handlers, which must not be
+  // torn down and rebuilt every time the parent re-renders.
+  const trackedRef = useRef<string | null>(trackedBus);
+  trackedRef.current = trackedBus;
+  const onUntrackRef = useRef(onUntrack);
+  onUntrackRef.current = onUntrack;
 
-  const select = useCallback((busCode: string | null) => {
-    selectedRef.current = busCode;
-    setSelected(busCode);
-    if (busCode) announceSelection(busCode);
+  const untrack = useCallback(() => {
+    if (!trackedRef.current) return;
+    // Cleared here as well as by the parent, so the very next frame stops
+    // steering the camera instead of fighting the gesture that ended it.
+    trackedRef.current = null;
+    onUntrackRef.current?.();
   }, []);
+
+  const select = useCallback(
+    (busCode: string | null) => {
+      selectedRef.current = busCode;
+      setSelected(busCode);
+      if (busCode) announceSelection(busCode);
+      // The followed bus is the one with its popup open. Closing that popup, or
+      // opening another bus's, is a rider who has finished watching it.
+      if (busCode !== trackedRef.current) untrack();
+    },
+    [untrack],
+  );
 
   // A trip can put two or three routes on the map, each with its own markers.
   // Opening a bus on one route closes whatever another had open, so the map
@@ -102,6 +133,40 @@ export function BusMarkers({ route, poll = true }: { route: Route; poll?: boolea
     selectionChannel.addEventListener('select', onOther);
     return () => selectionChannel.removeEventListener('select', onOther);
   }, [select]);
+
+  /** The zoom a newly followed bus is being brought down to, until it gets there. */
+  const zoomTo = useRef<number | null>(null);
+
+  // Following a bus opens its popup, so what it says stays in view as it moves.
+  // Waits for the bus to appear, which on a freshly mounted route is a poll away.
+  const trackedPresent = trackedBus !== null && tracks.some((t) => t.busCode === trackedBus);
+  useEffect(() => {
+    if (!trackedPresent || !trackedBus) return;
+    if (selectedRef.current !== trackedBus) select(trackedBus);
+    // Following a bus across the whole island tells nobody anything, so a map
+    // still at overview zoom is brought down to street level as it starts. A
+    // rider already closer than that keeps their zoom. Done by the follow
+    // itself, frame by frame, so it waits out the sheet resizing rather than
+    // cutting that animation off halfway.
+    zoomTo.current = map.getZoom() < TRACK_ZOOM ? TRACK_ZOOM : null;
+  }, [map, trackedBus, trackedPresent, select]);
+
+  // A deliberate pan or zoom hands the camera back, exactly as it does when the
+  // journey view is following the rider. Only gestures carry `originalEvent`;
+  // the camera moves made below to follow the bus arrive without one.
+  const following = trackedBus !== null;
+  useEffect(() => {
+    if (!following) return;
+    const onGesture = (e: { originalEvent?: unknown }) => {
+      if (e.originalEvent) untrack();
+    };
+    map.on('dragstart', onGesture);
+    map.on('zoomstart', onGesture);
+    return () => {
+      map.off('dragstart', onGesture);
+      map.off('zoomstart', onGesture);
+    };
+  }, [map, following, untrack]);
 
   const selectedTrack = useMemo(
     () => tracks.find((t) => t.busCode === selected) ?? null,
@@ -165,13 +230,19 @@ export function BusMarkers({ route, poll = true }: { route: Route; poll?: boolea
    * Runs for the life of the layer rather than per update, so a fix arriving
    * mid-glide simply redirects the one in flight. Only markers still in motion
    * are touched, so a map of parked buses costs nothing per frame.
+   *
+   * The open popup and a followed bus's camera ride the same drawn position as
+   * the marker, not the raw fix, so neither jumps ahead of the bus it belongs to.
    */
   useEffect(() => {
     let frame = 0;
+    let last = Date.now();
 
     const step = () => {
       const now = Date.now();
-      for (const entry of markers.current.values()) {
+      const dt = now - last;
+      last = now;
+      for (const [code, entry] of markers.current) {
         const progress = Math.min(1, (now - entry.startedAt) / GLIDE_MS);
         if (progress >= 1) {
           // Settled: make sure it is exactly on the reported fix, not near it.
@@ -179,28 +250,33 @@ export function BusMarkers({ route, poll = true }: { route: Route; poll?: boolea
             entry.atLng = entry.toLng;
             entry.atLat = entry.toLat;
             entry.marker.setLngLat([entry.atLng, entry.atLat]);
+            if (code === selectedRef.current) popup.current?.setLngLat([entry.atLng, entry.atLat]);
           }
-          continue;
+        } else {
+          const t = ease(progress);
+          entry.atLng = entry.fromLng + (entry.toLng - entry.fromLng) * t;
+          entry.atLat = entry.fromLat + (entry.toLat - entry.fromLat) * t;
+          entry.marker.setLngLat([entry.atLng, entry.atLat]);
+          if (code === selectedRef.current) popup.current?.setLngLat([entry.atLng, entry.atLat]);
         }
-        const t = ease(progress);
-        entry.atLng = entry.fromLng + (entry.toLng - entry.fromLng) * t;
-        entry.atLat = entry.fromLat + (entry.toLat - entry.fromLat) * t;
-        entry.marker.setLngLat([entry.atLng, entry.atLat]);
+        if (code === trackedRef.current) {
+          zoomTo.current = followBus(map, entry.atLng, entry.atLat, dt, zoomTo.current);
+        }
       }
       frame = requestAnimationFrame(step);
     };
 
     frame = requestAnimationFrame(step);
     return () => cancelAnimationFrame(frame);
-  }, []);
+  }, [map]);
+
+  const latest = useRef<BusTrack[]>(tracks);
+  latest.current = tracks;
 
   // The popup is created once per selection and then only repositioned, so it
   // does not blink out of existence on every ten-second poll. Its opening
   // position is read through a ref for that reason — depending on `tracks` here
   // would rebuild it on each one.
-  const latest = useRef<BusTrack[]>(tracks);
-  latest.current = tracks;
-
   useEffect(() => {
     const opened = latest.current.find((t) => t.busCode === selected);
     if (!opened) return;
@@ -214,7 +290,9 @@ export function BusMarkers({ route, poll = true }: { route: Route; poll?: boolea
       .setLngLat([opened.lng, opened.lat])
       .setDOMContent(host)
       .addTo(map);
-    frameForPopup(map, [opened.lng, opened.lat]);
+    // A followed bus is brought into frame by the follow itself, which an ease
+    // started here would only interrupt.
+    if (trackedRef.current !== opened.busCode) frameForPopup(map, [opened.lng, opened.lat]);
     const handleClose = () => select(null);
     instance.on('close', handleClose);
     popup.current = instance;
@@ -229,10 +307,6 @@ export function BusMarkers({ route, poll = true }: { route: Route; poll?: boolea
   }, [map, host, selected, select]);
 
   useEffect(() => {
-    if (selectedTrack) popup.current?.setLngLat([selectedTrack.lng, selectedTrack.lat]);
-  }, [selectedTrack]);
-
-  useEffect(() => {
     const current = markers.current;
     return () => {
       for (const entry of current.values()) entry.marker.remove();
@@ -244,7 +318,17 @@ export function BusMarkers({ route, poll = true }: { route: Route; poll?: boolea
     <>
       <BusTrails routeCode={route.code} color={route.color} tracks={tracks} />
       {selectedTrack &&
-        createPortal(<BusInfo track={selectedTrack} route={route} updatedAt={updatedAt} />, host)}
+        createPortal(
+          <BusInfo
+            track={selectedTrack}
+            route={route}
+            updatedAt={updatedAt}
+            tracking={selectedTrack.busCode === trackedBus}
+            onTrack={onTrack ? () => onTrack(selectedTrack.busCode) : undefined}
+            onUntrack={untrack}
+          />,
+          host,
+        )}
     </>
   );
 }
@@ -305,7 +389,71 @@ function describe(track: BusTrack, route: Route, now: number): string {
 function frameForPopup(map: maplibregl.Map, center: [number, number]) {
   const { top, bottom } = map.getPadding();
   const visibleCenter = (top + (map.getContainer().clientHeight - bottom)) / 2;
-  map.easeTo({ center, offset: [0, top + 56 - visibleCenter], duration: 400 });
+  map.easeTo({ center, offset: [0, popupAnchor(map).y - visibleCenter], duration: 400 });
+}
+
+/** Street level: close enough to see which road a followed bus is on. */
+const TRACK_ZOOM = 15;
+
+/**
+ * Where on screen a bus sits so its popup opens into open map: centred across
+ * the visible strip, near its top. Shared by the one-off framing above and the
+ * continuous follow below so a followed bus does not shift when it starts.
+ */
+function popupAnchor(map: maplibregl.Map): { x: number; y: number } {
+  const { top, left, right } = map.getPadding();
+  return { x: (left + (map.getContainer().clientWidth - right)) / 2, y: top + 56 };
+}
+
+/**
+ * How quickly the camera closes on a followed bus, as a time constant. Short
+ * enough that a gliding bus stays put on screen, long enough that starting to
+ * follow, or the sheet changing size, slides the map rather than cutting it.
+ */
+const FOLLOW_TAU_MS = 90;
+
+/**
+ * Moves the camera one frame closer to holding the bus at `popupAnchor`.
+ *
+ * Steps aside while MapLibre is running its own animation — the sheet's padding
+ * change, a popup's framing — because a camera jump would cancel it halfway.
+ * The gap that leaves is closed on the frames after, which is what makes the
+ * catch-up a slide rather than a cut.
+ *
+ * `zoomTo`, when given, is closed on in the same way, and what is left of it is
+ * returned: null once the zoom has arrived.
+ */
+function followBus(
+  map: maplibregl.Map,
+  lng: number,
+  lat: number,
+  dtMs: number,
+  zoomTo: number | null,
+): number | null {
+  if (map.isEasing() || map.isMoving()) return zoomTo;
+  // Frame-rate independent: a throttled tab covers the same ground per second.
+  const k = 1 - Math.exp(-Math.max(0, dtMs) / FOLLOW_TAU_MS);
+
+  let remaining = zoomTo;
+  if (zoomTo !== null) {
+    const dz = zoomTo - map.getZoom();
+    if (Math.abs(dz) < 0.01) {
+      map.jumpTo({ zoom: zoomTo });
+      remaining = null;
+    } else {
+      // Slower than the pan, so the bus is found before the streets come up.
+      map.jumpTo({ zoom: map.getZoom() + dz * (k / 2) });
+    }
+  }
+
+  const at = map.project([lng, lat]);
+  const want = popupAnchor(map);
+  const dx = at.x - want.x;
+  const dy = at.y - want.y;
+  if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return remaining;
+  const centre = map.project(map.getCenter());
+  map.jumpTo({ center: map.unproject([centre.x + dx * k, centre.y + dy * k]) });
+  return remaining;
 }
 
 /**
@@ -313,7 +461,21 @@ function frameForPopup(map: maplibregl.Map, center: [number, number]) {
  * position, so "updated" is when the feed answered, and everything about
  * movement is inferred — labelled as such rather than dressed up as telemetry.
  */
-function BusInfo({ track, route, updatedAt }: { track: BusTrack; route: Route; updatedAt: number }) {
+function BusInfo({
+  track,
+  route,
+  updatedAt,
+  tracking,
+  onTrack,
+  onUntrack,
+}: {
+  track: BusTrack;
+  route: Route;
+  updatedAt: number;
+  tracking: boolean;
+  onTrack?: () => void;
+  onUntrack: () => void;
+}) {
   const now = useTicker();
   const { t, lang } = useT();
   const stopped = isStopped(track, now);
@@ -377,6 +539,23 @@ function BusInfo({ track, route, updatedAt }: { track: BusTrack; route: Route; u
       <p className="mt-2 text-[10px] leading-snug text-ink-500">
         {track.heading === null ? t('positionOnlyNote') : t('inferredMotionNote')}
       </p>
+
+      {(onTrack || tracking) && (
+        <button
+          type="button"
+          data-testid="bus-track"
+          aria-pressed={tracking}
+          onClick={tracking ? onUntrack : onTrack}
+          className={`mt-3 inline-flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl text-sm font-semibold ${
+            tracking
+              ? 'border border-white/15 bg-ink-800 text-ink-100 active:bg-ink-700'
+              : 'bg-brand-500 text-white active:bg-brand-400'
+          }`}
+        >
+          <TrackIcon />
+          {tracking ? t('stopTracking') : t('trackBus')}
+        </button>
+      )}
     </div>
   );
 }
@@ -389,4 +568,13 @@ function useTicker(intervalMs = 1000): number {
     return () => clearInterval(id);
   }, [intervalMs]);
   return now;
+}
+
+/** A crosshair: "keep this in the middle". Shared with the stop board and the map pill. */
+export function TrackIcon({ className = 'size-4' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={`${className} shrink-0 fill-current`} aria-hidden>
+      <path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm8.9 3A9 9 0 0 0 13 3.1V1h-2v2.1A9 9 0 0 0 3.1 11H1v2h2.1a9 9 0 0 0 7.9 7.9V23h2v-2.1a9 9 0 0 0 7.9-7.9H23v-2h-2.1ZM12 19a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z" />
+    </svg>
+  );
 }
