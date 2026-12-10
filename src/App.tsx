@@ -7,7 +7,7 @@ import { useMap } from '@/components/map/MapContext';
 import { MapPadding } from '@/components/map/MapPadding';
 import { StopMarkers } from '@/components/map/StopMarkers';
 import { RouteShapeLayer } from '@/components/map/RouteShapeLayer';
-import { BusMarkers } from '@/components/map/BusMarkers';
+import { BusMarkers, TrackIcon } from '@/components/map/BusMarkers';
 import { WalkRouteLayer } from '@/components/map/WalkRouteLayer';
 import { UserMarker } from '@/components/map/UserMarker';
 import { EndpointMarkers } from '@/components/map/EndpointMarkers';
@@ -56,6 +56,7 @@ import {
 } from '@/lib/transit/places';
 import { readUrlState, writeUrlState } from '@/lib/urlState';
 import type { JourneyStep } from '@/lib/transit/journey';
+import type { TrackTarget } from '@/lib/transit/tracking';
 import { useT } from '@/i18n';
 import { DayTimetableError, RtlApiError } from '@/api/rtl';
 import type { Itinerary, Place, Route, Stop, TripTiming, WalkLeg } from '@/lib/transit/types';
@@ -102,6 +103,23 @@ export default function App() {
   const [snap, setSnap] = useState<SheetSnap>('half');
   /** Whether the map is still tracking the rider, or they have panned away. */
   const [following, setFollowing] = useState(true);
+  /**
+   * The one bus the map is following, if any. Belongs to the screen it was
+   * started from: moving to another screen, or setting off on a journey, hands
+   * the camera back to whatever that screen frames.
+   */
+  const [tracked, setTracked] = useState<TrackTarget | null>(null);
+  const untrack = useCallback(() => setTracked(null), []);
+  /**
+   * The route whose buses the stop board has put on the map. Outlives the
+   * tracking that put it there, so letting go of a bus — by panning to look
+   * around — does not also make it vanish.
+   */
+  const [stopBusRoute, setStopBusRoute] = useState<string | null>(null);
+  useEffect(() => {
+    setTracked(null);
+    setStopBusRoute(null);
+  }, [view]);
 
   const addSaved = useSavedPlaces((s) => s.add);
   const removeSaved = useSavedPlaces((s) => s.remove);
@@ -522,6 +540,7 @@ export default function App() {
     pendingSince.current = null;
     setSnap('half');
     setFollowing(true);
+    setTracked(null);
     journey.start();
   }, [journey.start]);
 
@@ -622,6 +641,38 @@ export default function App() {
     else addSaved(destination);
   }, [destination, savedDestination, addSaved, removeSaved]);
 
+  const trackedRoute = tracked && graph ? (graph.routes.get(tracked.routeCode) ?? null) : null;
+  const stopRoute = stopBusRoute && graph ? (graph.routes.get(stopBusRoute) ?? null) : null;
+
+  /**
+   * Following ends when the bus's route stops being drawn under it — the home
+   * filter narrowed past it, say — rather than leaving a pill following nothing.
+   * A bus that leaves the feed is let go by its own layer.
+   */
+  const drawnBusRoutes = useMemo(() => {
+    const codes = new Set<string>();
+    if (view === 'detail') busLegs.forEach((leg) => codes.add(leg.route.code));
+    if (view === 'route' && selectedRoute) codes.add(selectedRoute.code);
+    homeBusRoutes.forEach((route) => codes.add(route.code));
+    if (view === 'stop' && stopBusRoute) codes.add(stopBusRoute);
+    return codes;
+  }, [view, busLegs, selectedRoute, homeBusRoutes, stopBusRoute]);
+  useEffect(() => {
+    if (tracked && !drawnBusRoutes.has(tracked.routeCode)) setTracked(null);
+  }, [tracked, drawnBusRoutes]);
+
+  /**
+   * What each route's bus layer needs to offer and carry out following a bus.
+   * Mid-journey the map follows the rider instead, so no bus offers it there.
+   */
+  const trackProps = (route: Route) => ({
+    trackedBus: tracked?.routeCode === route.code ? tracked.busCode : null,
+    onTrack: journey.active
+      ? undefined
+      : (busCode: string) => setTracked({ routeCode: route.code, busCode }),
+    onUntrack: untrack,
+  });
+
   /**
    * The one action the open screen exists to offer, pinned below it. A journey
    * is read while moving, so the button that completes the current step has to
@@ -665,7 +716,7 @@ export default function App() {
             ))}
           {view === 'detail' &&
             busLegs.map((leg) => (
-              <BusMarkers key={leg.route.code} route={leg.route} />
+              <BusMarkers key={leg.route.code} route={leg.route} {...trackProps(leg.route)} />
             ))}
           {view === 'route' && selectedRoute && (
             <>
@@ -676,7 +727,7 @@ export default function App() {
                 boardIndex={-1}
                 alightIndex={-1}
               />
-              <BusMarkers route={selectedRoute} />
+              <BusMarkers route={selectedRoute} {...trackProps(selectedRoute)} />
             </>
           )}
           {homeShapeRoutes.map((route) => (
@@ -690,8 +741,12 @@ export default function App() {
             />
           ))}
           {homeBusRoutes.map((route) => (
-            <BusMarkers key={route.code} route={route} poll={false} />
+            <BusMarkers key={route.code} route={route} poll={false} {...trackProps(route)} />
           ))}
+          {/* The stop board draws no buses of its own; the route of one followed from it is. */}
+          {view === 'stop' && stopRoute && (
+            <BusMarkers key={stopRoute.code} route={stopRoute} {...trackProps(stopRoute)} />
+          )}
           {walkedDetail && <WalkRouteLayer itinerary={walkedDetail} />}
           {journey.active ? (
             <FollowUser
@@ -720,6 +775,33 @@ export default function App() {
             <LocateIcon />
             {t('recentre')}
           </button>
+        )}
+
+        {tracked && trackedRoute && (
+          <div
+            className="absolute inset-x-0 z-10 flex justify-center px-4"
+            style={{ bottom: sheetHeightPx + 12 }}
+          >
+            <div
+              data-testid="tracking-pill"
+              className="inline-flex min-h-11 max-w-full items-center gap-1.5 rounded-full bg-ink-900/90 ps-4 text-sm font-medium text-brand-400 shadow-lg backdrop-blur"
+            >
+              <TrackIcon />
+              <span className="truncate">
+                {t('trackingBus', { route: trackedRoute.routeNumber, bus: tracked.busCode })}
+              </span>
+              <button
+                type="button"
+                onClick={untrack}
+                aria-label={t('stopTracking')}
+                className="grid size-11 shrink-0 place-items-center rounded-full text-ink-300 active:bg-white/10"
+              >
+                <svg viewBox="0 0 24 24" className="size-4 fill-current" aria-hidden>
+                  <path d="M19 6.4 17.6 5 12 10.6 6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12z" />
+                </svg>
+              </button>
+            </div>
+          </div>
         )}
 
         <header
@@ -849,6 +931,14 @@ export default function App() {
               const route = graph.routes.get(code);
               if (route) openRoute(route, origin && destination ? 'results' : 'home');
             }}
+            tracked={tracked}
+            onTrackBus={(target) => {
+              setTracked(target);
+              setStopBusRoute(target.routeCode);
+              // The board stays reachable at the bottom; the bus needs the room.
+              if (!wide) setSnap('collapsed');
+            }}
+            onUntrack={untrack}
             onRouteFrom={(s) => {
               chooseOrigin({ name: s.name, lat: s.lat, lng: s.lng, stopCode: s.code });
               setView(destination ? 'results' : 'home');

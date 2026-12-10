@@ -266,6 +266,165 @@ for (const notches of [-3, 6, -2]) {
 }
 await liveCtx.close();
 
+// Following a bus from a stop's arrival board: the Track button on its row must
+// keep the bus where it is on screen while it drives, and a pan must let go.
+// Both feeds are stubbed so one known bus is arriving at one known stop, driving
+// up the route's own stops ~every poll, which is what makes "the map moved with
+// it" a measurable claim rather than whatever the fleet happens to be doing.
+const rtlRoutes = (await (await fetch(`${RTL_API}/booking/v2/bus/routedetails`)).json()).routeResponse ?? [];
+const r2 = rtlRoutes.find((r) => r.routeNumber === 'R2');
+const r2Stops = [...(r2?.busRouteStopList ?? [])].sort((a, b) => a.order - b.order);
+const TARGET_INDEX = 10;
+const target = r2Stops[TARGET_INDEX];
+const trackCtx = await browser.newContext({
+  viewport: { width: 390, height: 844 },
+  isMobile: true,
+  hasTouch: true,
+  geolocation: { latitude: 4.1755, longitude: 73.5093 },
+  permissions: ['geolocation'],
+});
+const trackPage = await trackCtx.newPage();
+const trackErrors = [];
+trackPage.on('pageerror', (e) => trackErrors.push(`pageerror: ${e.message}`));
+let trackPolls = 0;
+let trackStart = 0;
+await trackPage.route('**/livecoordinates', (route) => {
+  const routeCode = route.request().postDataJSON()?.routeCode ?? '';
+  // Driven by the clock rather than by request count, since several hooks ask
+  // for the same route: a stop every eight seconds, from eight stops out.
+  if (routeCode === r2?.code) {
+    trackPolls++;
+    trackStart ||= Date.now();
+  }
+  const at = Math.min(TARGET_INDEX - 8 + (Date.now() - (trackStart || Date.now())) / 8_000, TARGET_INDEX);
+  const from = r2Stops[Math.floor(at)];
+  const to = r2Stops[Math.min(Math.floor(at) + 1, r2Stops.length - 1)];
+  const f = at - Math.floor(at);
+  const busList =
+    routeCode !== r2?.code
+      ? []
+      : [
+          {
+            busCode: 'E2E-T',
+            plateNumber: 'T1T0001',
+            latitude: Number(from.latitude) + (Number(to.latitude) - Number(from.latitude)) * f,
+            longitude: Number(from.longitude) + (Number(to.longitude) - Number(from.longitude)) * f,
+          },
+        ];
+  return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ busList }) });
+});
+await trackPage.route('**/all-stops-of-route', (route) => {
+  const routeCode = route.request().postDataJSON()?.routeCode ?? '';
+  const rows =
+    routeCode !== r2?.code
+      ? []
+      : [
+          {
+            eta: '5 Minutes ',
+            vehicleCode: 'E2E-T',
+            stopName: target.name,
+            stopCode: target.code,
+            stopOrder: target.order,
+            routeCode,
+            routeNumber: null,
+            routeName: r2.name,
+            destination: 'Somewhere',
+            direction: 'O',
+          },
+        ];
+  return route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ inboundStopsETAList: rows, outboundStopsETAList: [] }),
+  });
+});
+
+await trackPage.goto(`${URL}?line=R2`, { waitUntil: 'networkidle', timeout: 45_000 });
+await trackPage.waitForTimeout(5000);
+await trackPage.locator('[data-testid="route-stop"]').filter({ hasText: target.name }).first().click();
+const trackButton = trackPage.locator('[data-testid="stop-track"]').first();
+await trackButton.waitFor({ timeout: 20_000 }).catch(() => {});
+check((await trackButton.count()) > 0, `an arriving bus on the stop board offers Track (${target.name})`);
+
+/** Where the followed bus is drawn on screen. */
+const busOnScreen = () =>
+  trackPage.evaluate(() => {
+    const el = document.querySelector('.rtl-bus[data-selected="true"]');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+
+if ((await trackButton.count()) > 0) {
+  await trackButton.click();
+  await trackPage.waitForTimeout(3000);
+  const pill = trackPage.locator('[data-testid="tracking-pill"]');
+  check(
+    (await pill.count()) > 0 && /Tracking R2 · E2E-T/.test(await pill.innerText()),
+    'tracking says which bus it is following',
+  );
+  check(/T1T0001/.test(await trackPage.locator('.maplibregl-popup').innerText().catch(() => '')), 'the followed bus has its popup open');
+
+  const before = await busOnScreen();
+  const pollsBefore = trackPolls;
+  // Long enough for at least one new fix and its glide to land.
+  await trackPage.waitForTimeout(13_000);
+  const after = await busOnScreen();
+  const drift = before && after ? Math.hypot(after.x - before.x, after.y - before.y) : Infinity;
+  check(
+    trackPolls > pollsBefore && drift < 8,
+    `the map moves with the followed bus (${trackPolls - pollsBefore} fixes, drifted ${drift.toFixed(1)}px)`,
+  );
+  check(after !== null && Math.abs(after.x - 195) < 12, `the followed bus is centred across the map (x=${after?.x.toFixed(0)})`);
+
+  // A deliberate pan hands the camera back.
+  const box = await trackPage.locator('.maplibregl-canvas').boundingBox();
+  await trackPage.mouse.move(box.x + box.width / 2, box.y + 520);
+  await trackPage.mouse.down();
+  await trackPage.mouse.move(box.x + box.width / 2 + 80, box.y + 560, { steps: 8 });
+  await trackPage.mouse.up();
+  await trackPage.waitForTimeout(800);
+  check((await pill.count()) === 0, 'panning the map stops following the bus');
+
+  // The control for the drift check above: once let go, the same fixes move the
+  // bus across a map that stays put.
+  const loose = await busOnScreen();
+  const pollsLoose = trackPolls;
+  await trackPage.waitForTimeout(12_000);
+  const moved = await busOnScreen();
+  const shift = loose && moved ? Math.hypot(moved.x - loose.x, moved.y - loose.y) : 0;
+  check(
+    trackPolls > pollsLoose && shift > 8,
+    `a bus no longer followed moves across the map (${shift.toFixed(1)}px)`,
+  );
+}
+
+// The same follow, started from a bus's own popup on the route screen.
+await trackPage.goto(`${URL}?line=R2`, { waitUntil: 'networkidle', timeout: 45_000 });
+await trackPage.locator('.rtl-bus-body').first().waitFor({ timeout: 20_000 }).catch(() => {});
+await trackPage.locator('.rtl-bus-body').first().click().catch(() => {});
+await trackPage.waitForTimeout(800);
+const popupTrack = trackPage.locator('[data-testid="bus-track"]');
+check((await popupTrack.count()) > 0 && /Track this bus/.test(await popupTrack.innerText()), 'a bus popup offers Track');
+if ((await popupTrack.count()) > 0) {
+  await popupTrack.click();
+  await trackPage.waitForTimeout(1500);
+  check(
+    (await trackPage.locator('[data-testid="tracking-pill"]').count()) > 0 &&
+      /Stop tracking/.test(await popupTrack.innerText()),
+    'tracking from the popup shows it is following',
+  );
+  await trackPage.locator('[data-testid="tracking-pill"] button').click();
+  await trackPage.waitForTimeout(500);
+  check(
+    (await trackPage.locator('[data-testid="tracking-pill"]').count()) === 0 &&
+      /Track this bus/.test(await popupTrack.innerText()),
+    'the pill stops following and leaves the popup open',
+  );
+}
+check(trackErrors.length === 0, `no page errors while tracking${trackErrors.length ? `: ${trackErrors[0]}` : ''}`);
+await trackCtx.close();
+
 // A trip is state, not a session: the address bar carries it, so a refresh comes
 // back to it and the link works on somebody else's phone. The same params are
 // what let the offline reload above land where it left off.
@@ -394,8 +553,7 @@ const navErrors = [];
 // so the stop to walk to is read back out of the instruction and looked up,
 // rather than pinned to whichever one it chose the day this was written.
 const stopCoords = new Map();
-for (const route of (await (await fetch(`${RTL_API}/booking/v2/bus/routedetails`)).json())
-  .routeResponse ?? []) {
+for (const route of rtlRoutes) {
   for (const stop of route.busRouteStopList ?? []) {
     if (!stopCoords.has(stop.name)) {
       stopCoords.set(stop.name, {

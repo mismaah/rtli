@@ -226,6 +226,10 @@ export const en = {
   updatedAndMoved: 'Updated {updated} · moved {moved}',
   positionOnlyNote: 'RTL reports position only — direction appears once the bus has moved.',
   inferredMotionNote: 'Direction and speed are estimated from recent positions.',
+  trackBus: 'Track this bus',
+  stopTracking: 'Stop tracking',
+  trackingBus: 'Tracking {route} · {bus}',
+  trackBusOnMap: 'Track {route} bus {bus} on the map',
 
   // ---- Live ETA labels -------------------------------------------------
   etaArriving: 'Arriving',
